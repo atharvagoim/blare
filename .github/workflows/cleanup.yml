@@ -1,22 +1,47 @@
 name: Purge expired shares
 
 # Vercel Hobby cron runs once a day. This pings the same endpoint every 5 minutes so expired
-# files are deleted from storage soon after they expire (expiry is also enforced on every request).
-# Add repository secrets: APP_URL (e.g. https://your-project.vercel.app) and CRON_SECRET (same as in Vercel).
+# files are deleted soon after they expire (expiry is also enforced on every request).
+# Repository secrets: APP_URL (e.g. https://your-project.vercel.app) and CRON_SECRET (same as in Vercel).
 on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
 
+concurrency:
+  group: purge-expired-shares
+  cancel-in-progress: false
+
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - name: Call cleanup endpoint
         env:
           APP_URL: ${{ secrets.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          curl --fail --silent --show-error --max-time 60 \
-            -H "Authorization: Bearer ${CRON_SECRET}" \
-            "${APP_URL%/}/api/cron/cleanup"
+          set -u
+          if [ -z "${APP_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::Repository secret APP_URL or CRON_SECRET is missing"
+            exit 1
+          fi
+          URL="$(printf '%s' "$APP_URL" | tr -d '[:space:]')"
+          URL="${URL%/}/api/cron/cleanup"
+          SECRET="$(printf '%s' "$CRON_SECRET" | tr -d '[:space:]')"
+
+          for attempt in 1 2 3; do
+            code=$(curl --silent --show-error --max-time 45 \
+              --output body.txt --write-out '%{http_code}' \
+              -H "Authorization: Bearer ${SECRET}" "$URL" || echo 000)
+            echo "Attempt $attempt: HTTP $code"
+            head -c 500 body.txt; echo
+            case "$code" in
+              2*) exit 0 ;;
+              401|403|404) echo "::error::HTTP $code is not temporary. Check CRON_SECRET, APP_URL and that the route exists."; exit 1 ;;
+            esac
+            sleep $((attempt * 5))
+          done
+          echo "::error::Cleanup endpoint still failing after 3 attempts"
+          exit 1
